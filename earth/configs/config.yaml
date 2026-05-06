@@ -1,0 +1,44 @@
+device: auto
+
+data:
+  data_dir: data/earth_data
+  batch_size: 1024
+  dataset_file: earthquake
+  num_workers: 4
+  pin_memory: true
+  expand_train: true
+
+model:
+  type: sphere # euclidean | sphere | spectral
+  dim_noise: 3
+  hidden_dim: 128
+  n_blocks: 4
+  temperature: 0.35
+  max_step: 1.0
+  ignore_self_neg: true
+  kernel_type: gaussian # gaussian | laplace | matern_spectral
+  use_grad_form: false
+  matern_nu: 1.5
+  matern_kappa: 1.0
+  matern_Lmax: 100
+
+train:
+  project: drifting-earth
+  run_name: null
+  epochs: 20
+  warmup_steps: 2500
+  lr: 0.0001
+  log_every: 50
+  eval_every: 500
+  grad_clip: 1.0
+  weight_decay: 0.01
+  ema_decay: 0.999
+  mmd_gamma: 1.0
+
+  # best model selection
+  selection_metric: mmd
+  selection_mode: min
+  n_eval_repeats: 3
+
+  # early stopping
+  early_stopping_patience: 10

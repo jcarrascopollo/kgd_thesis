@@ -1,0 +1,27 @@
+name: cat-drift
+channels:
+  - conda-forge
+  - defaults
+
+dependencies:
+  - python=3.10
+  - numpy
+  - scipy
+  - pandas
+  - matplotlib
+  - scikit-learn
+  - rdkit
+  - pyyaml
+  - tqdm
+  - networkx
+  - platformdirs
+  - pip
+  - pip:
+      - torch==2.6.0
+      - torchvision==0.21.0
+      - torchaudio==2.6.0
+      - torch-geometric==2.7.0
+      - wandb==0.25.0
+      - fcd==1.2.2
+      - pybigtools==0.2.5
+      - pyfaidx==0.9.0.3

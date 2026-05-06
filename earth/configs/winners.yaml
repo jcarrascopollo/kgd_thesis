@@ -1,0 +1,200 @@
+euclidean-laplace:
+  earthquake:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0008248803234775908
+    temperature: 0.3557840873771438
+    max_step: 0.05182648274405109
+  volcano:
+    n_blocks: 3
+    hidden_dim: 8
+    lr: 0.0008556613987154778
+    temperature: 0.3400429512391069
+    max_step: 0.1720964189221391
+  fire:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0008763626422190502
+    temperature: 0.22059927309228364
+    max_step: 2.48671352141099
+  flood:
+    n_blocks: 3
+    hidden_dim: 16
+    lr: 0.0008785143159238377
+    temperature: 0.46105983026798514
+    max_step: 0.38357566953602246
+euclidean-gaussian-gradient:
+  earthquake:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0006903812675067828
+    temperature: 0.336298985513385
+    max_step: 0.022002423375020643
+  volcano:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0007252665304854175
+    temperature: 0.34771458142485834
+    max_step: 0.07916685732635692
+  fire:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0002731990407975815
+    temperature: 0.34891060769785176
+    max_step: 0.05368833366125301
+  flood:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0009480589968046516
+    temperature: 0.7827655953360032
+    max_step: 2.480907301184687
+euclidean-laplace-gradient:
+  earthquake:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 0.00038748130042854967
+    temperature: 0.9722886802269508
+    max_step: 0.2784422152723665
+  volcano:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0007958532308477784
+    temperature: 0.35755404736963475
+    max_step: 0.05329224842340453
+  fire:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0008622151764302384
+    temperature: 0.8009953730191455
+    max_step: 0.4494853524952295
+  flood:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 0.0007763982839703829
+    temperature: 0.2967509586368797
+    max_step: 0.04078027265373483
+sphere-laplace:
+  earthquake:
+    n_blocks: 3
+    hidden_dim: 16
+    lr: 0.0005293914203816425
+    temperature: 0.4951144464343905
+    max_step: 0.05014071938028193
+  volcano:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 0.0004957479928485892
+    temperature: 0.8182624053451225
+    max_step: 0.023666414139408513
+  fire:
+    n_blocks: 2
+    hidden_dim: 8
+    lr: 0.0009374376287072008
+    temperature: 0.2027723016921303
+    max_step: 0.07630747042264723
+  flood:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0006842657405297644
+    temperature: 0.8820488294432609
+    max_step: 0.016068555958682593
+sphere-gaussian-gradient:
+  earthquake:
+    n_blocks: 3
+    hidden_dim: 8
+    lr: 0.00012264905943081987
+    temperature: 0.14496213511138908
+    max_step: 2.9356728286406697
+  volcano:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 0.0008683392178018228
+    temperature: 0.6537785708237789
+    max_step: 1.1906239805438104
+  fire:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 1.2615460331500666e-05
+    temperature: 0.5459155676685122
+    max_step: 0.02752089120444649
+  flood:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 0.0006064447292162487
+    temperature: 0.24753022958969556
+    max_step: 2.49286797982973
+sphere-laplace-gradient:
+  earthquake:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0005170281534625539
+    temperature: 0.7177499834666187
+    max_step: 0.010511136134036037
+  volcano:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0005239560236041537
+    temperature: 0.3250205222709259
+    max_step: 0.23185428711371084
+  fire:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0009698150595201888
+    temperature: 0.633234328792023
+    max_step: 0.03939147663737867
+  flood:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 0.0005523151536977864
+    temperature: 0.1291070306827675
+    max_step: 0.26375748873731175
+sphere-matern-nu2p5:
+  earthquake:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.00023642908860436212
+    matern_kappa: 3.7986876203058553
+    max_step: 1.6355209768238077
+  volcano:
+    n_blocks: 2
+    hidden_dim: 8
+    lr: 0.0009158637181786632
+    matern_kappa: 5.74951483406101
+    max_step: 0.030504502787522567
+  fire:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 0.0005597732397116317
+    matern_kappa: 2.736746771312218
+    max_step: 0.01869700323369702
+  flood:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 3.15574933605544e-05
+    matern_kappa: 2.447787035714958
+    max_step: 0.046619859933456353
+sphere-matern-nuinf:
+  earthquake:
+    n_blocks: 3
+    hidden_dim: 32
+    lr: 3.1483102348079735e-05
+    matern_kappa: 0.4963938491261337
+    max_step: 1.2704590300216525
+  volcano:
+    n_blocks: 4
+    hidden_dim: 32
+    lr: 2.726145261620883e-05
+    matern_kappa: 0.5594793528872875
+    max_step: 0.03572505364747193
+  fire:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 1.6513772789455108e-05
+    matern_kappa: 0.5030626749514542
+    max_step: 2.738591156972212
+  flood:
+    n_blocks: 2
+    hidden_dim: 32
+    lr: 2.955553241592835e-05
+    matern_kappa: 0.31485680109659114
+    max_step: 2.7073820190842923

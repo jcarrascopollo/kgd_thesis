@@ -1,0 +1,15 @@
+wandb/*
+wandb_eval_frames/*
+data/*
+artifacts/*
+tools/*
+jobs/*
+tools/*
+papers/*
+__pycache__/*
+*/__pycache__/*
+*.pt
+*.pth
+*.log
+*.ckpt
+context

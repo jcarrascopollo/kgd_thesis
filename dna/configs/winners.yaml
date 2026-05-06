@@ -1,0 +1,17 @@
+sphere-laplace:
+  eta: 0.5
+  sigma: 0.005
+  max_step: 0.5
+  lr: 1.0e-5
+
+sphere-gaussian-gradient:
+  eta: 0.1
+  sigma: 0.005
+  max_step: 0.5
+  lr: 1.0e-4
+
+sphere-laplace-gradient:
+  eta: 0.5
+  sigma: 0.005
+  max_step: 0.5
+  lr: 1.0e-5

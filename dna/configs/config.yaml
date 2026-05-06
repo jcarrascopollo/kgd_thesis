@@ -1,0 +1,38 @@
+device: auto
+
+data:
+  data_dir: data/dna_promoter
+  batch_size: 128
+  seq_len: 1024
+  n_tsses: 100000
+  train_rand_offset: 10
+  signal_key: signal_1c
+
+model:
+  type: euclidean
+  dim_noise: 16
+  hidden_dim: 256
+  sigma: 0.05
+  eta: 0.1
+  max_step: 0.5
+  kernel_type: laplace
+  use_grad_form: true
+  loss_form: clip            # clip | unit
+  loss_reduction: sum        # sum -> sum-over-(L,4) then mean-over-B; mean -> mean over all
+  kernel_norm: softmax       # ratio | softmax (log-space, underflow-safe)
+  temperatures: [0.01]       # null -> [sigma]; list of >=2 floats -> per-τ V is RMS-normalized then summed (App. A.6)
+
+train:
+  project: drifting-dna
+  run_name: null
+  epochs: 50
+  warmup_steps: 2500
+  lr: 0.0001
+  log_every: 50
+
+  eval_every: 300
+  grad_clip: 1.0
+  weight_decay: 0.01
+  ema_decay: 0.999
+  early_stop_patience: 7
+  early_stop_min_delta: 0.0001
