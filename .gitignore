@@ -11,6 +11,7 @@ __pycache__/
 .vscode/
 .idea/
 .claude/
+make_gifs/
 
 # Datasets / outputs 
 data/

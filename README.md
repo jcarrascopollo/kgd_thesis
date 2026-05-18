@@ -1,11 +1,15 @@
-# 🧲 Drift Right: Kernel-Gradient Drifting Models
+# 🧲 Kernel-Gradient Drifting Models
 
-> Code for the NeurIPS 2026 submission _Drift Right: Kernel-Gradient Drifting Models_.
+> Code for the NeurIPS 2026 submission _Kernel-Gradient Drifting Models_.
 > Three independent experiment folders reproduce the paper's three empirical sections.
+
+**New here?** Start with [`demo.ipynb`](demo.ipynb) — a short, self-contained
+notebook that demonstrates kernel-gradient drifting on a 2-D toy.
 
 ## 📁 Layout
 
 ```
+demo.ipynb  self-contained intro notebook (no data, CPU/MPS)
 toy/        synthetic experiments (Tab. 1, Fig. 3, Figs. 4-8 appendix)
   euclidean/    Matérn-ν sweep on R^2 (Fig. 3)
   geometric/    Sphere / hyperboloid drifts (Tab. 1 + Figs. 4-8 appendix)
