@@ -1,7 +1,7 @@
 """Render the 4x4 comparison grid + per-cell metrics.
 
 Rows:    datasets (checkerboard_sphere, checkerboard_hyperboloid, swissroll_sphere, swissroll_hyperboloid)
-Columns: modes    (euclidean-base, euclidean-gradient, manifold-base, manifold-gradient)
+Columns: modes    (Ambient-Displacement, Ambient-Gradient, Manifold-Displacement, Manifold-Gradient)
 
 Display: final-step samples on the appropriate manifold.
 Metrics: sw = min sliced-W2 during training; tile = final-step tile accuracy.
@@ -38,11 +38,15 @@ MODES = [
     ("manifold",  "base"),
     ("manifold",  "gradient"),
 ]
+# Display labels only -- the tuple KEYS stay the data tokens written by main.py
+# (results/<dataset>/<geom>-<method>/...); these strings are what appears on the
+# figures: euclidean->Ambient, manifold->Manifold, base->Displacement,
+# gradient->Gradient.
 MODE_LABELS = {
-    ("euclidean", "base"):     "Euclidean · base",
-    ("euclidean", "gradient"): "Euclidean · grad",
-    ("manifold",  "base"):     "Manifold · base",
-    ("manifold",  "gradient"): "Manifold · grad",
+    ("euclidean", "base"):     "Ambient · Displacement",
+    ("euclidean", "gradient"): "Ambient · Gradient",
+    ("manifold",  "base"):     "Manifold · Displacement",
+    ("manifold",  "gradient"): "Manifold · Gradient",
 }
 METHOD_COLORS = {"base": "#2ca02c", "gradient": "#1f77b4"}
 ROOT = Path("results")

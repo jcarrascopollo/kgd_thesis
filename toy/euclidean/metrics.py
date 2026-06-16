@@ -22,7 +22,7 @@ def c2st(
     max_iter: int = 500,
     seed: Optional[int] = None,
 ) -> float:
-    """Classifier two-sample test accuracy. 0.5 ≈ indistinguishable, 1.0 = trivially separable."""
+    """Classifier two-sample test accuracy. 0.5 ≈ indistinguishable, 1.0 = separable."""
     x = _to_numpy(x)
     y = _to_numpy(y)
     z = np.concatenate([x, y], axis=0)

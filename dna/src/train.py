@@ -1,307 +1,456 @@
-from dataclasses import dataclass
-from typing import Optional, List
-import time
-import math
+"""Training loop for the promoter-DNA kernel-gradient-drift model.
+
+One backbone, one drift loss, multi-temperature sum, coherent (activity-
+stratified) batches. Six geometry cells
+
+    ambient | simplex | sphere   x   no-grad | grad-form
+
+plus the spectral Matern kernel-score drift on (S^3_+)^L, are all selected by a
+handful of booleans on `cfg` (see `src.main`). The forward pass is identical
+across cells:
+
+    noise (B,L,4) + signal (B,L,1) --backbone--> logits (B,L,4)
+    x = (sphere-embed | softmax | raw)
+    loss = drift_loss(x, real_onehot, temps, dist_norm, grad_form)   # multi-T
+
+Model selection is on the chromosome-10 validation split via three in-memory
+EMA snapshots (best paper-score, lowest Sei-MSE, highest k-mer); each is given
+ONE final eval on the held-out test chromosomes (chr8/9). Nothing is selected on
+test. See the README for the objective and the reported numbers.
+"""
+
+from __future__ import annotations
+
 import copy
-import wandb
+import os
+import random
+import time
+
+import numpy as np
 import torch
-from torch import nn
-from pathlib import Path
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
-from task.promoter_task import evaluate_promoter_model
+from src.data.dataset import PromoterDataset
+from src.data.cluster_sampler import CoherentBatchSampler
+from src.eval.kmer import KmerFreq
+from src.eval.sei_eval import SeiEval
+from src.model.backbone import PromoterBackbone
+from src.model.drift_core import (drift_loss, drift_loss_sphere,
+                                   drift_loss_sphere_spectral)
+from src.model.spectral_kernel import matern_weights_s3
+from src.utils.logger import JsonlWriter, make_run_dir, setup_logger
 
-
-@dataclass
-class TrainConfig:
-    project: str = "drifting-dna"
-    run_name: Optional[str] = None
-    epochs: int = 50
-    lr: float = 1e-4
-    warmup_steps: int = 1000
-    log_every: int = 50
-    eval_every: int = 500
-    device: str = "cpu"
-    batch_size: int = 128
-    grad_clip: Optional[float] = 1.0
-    weight_decay: float = 1e-2
-    ema_decay: float = 0.999
-    signal_key: str = "signal_1c"
-    sigma: float = 0.35
-    data_dir: Optional[str] = None
-    eta: float = 1.0
-    max_step: float = 1.0
-    model_type: str = "sphere"
-    kernel_type: str = "gaussian"
-    use_grad_form: bool = False
-    loss_form: str = "clip"
-    kernel_norm: str = "ratio"
-    temperatures: Optional[List[float]] = None
-    loss_reduction: str = "sum"
-
-    early_stop_metric: str = "kmer_corr_k6"
-    early_stop_patience: int = 3
-    early_stop_min_delta: float = 1e-4
+BASES = ("A", "C", "G", "T")
+SEQ_LEN, ALPHA = 1024, 4
 
 
-def update_ema(model: nn.Module, ema_model: nn.Module, decay: float):
-    with torch.no_grad():
-        for param, ema_param in zip(model.parameters(), ema_model.parameters()):
-            ema_param.data.mul_(decay).add_(param.data, alpha=1.0 - decay)
+# ----------------------------- utilities -----------------------------
+
+def seed_everything(seed: int, strict: bool = False):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    # cudnn.deterministic makes dilated 1D conv ~100x slower on H100; opt-in only.
+    torch.backends.cudnn.deterministic = bool(strict)
+    torch.backends.cudnn.benchmark = not strict
 
 
-def train(
-    model: nn.Module,
-    train_loader,
-    val_loader,
-    test_loader,
-    cfg: TrainConfig,
-) -> None:
-    model.to(cfg.device)
-    model.train()
+def worker_init(worker_id: int):
+    base = torch.initial_seed() % (2**32)
+    np.random.seed(base + worker_id)
+    random.seed(base + worker_id)
 
-    ema_model = copy.deepcopy(model)
-    for param in ema_model.parameters():
-        param.requires_grad_(False)
-    ema_model.eval()
 
-    optim = torch.optim.AdamW(
-        model.parameters(),
-        lr=cfg.lr,
-        betas=(0.9, 0.95),
-        weight_decay=cfg.weight_decay,
+def lr_lambda(step: int, warmup: int) -> float:
+    return 1.0 if warmup <= 0 else min(step / warmup, 1.0)
+
+
+def total_grad_norm(model) -> float:
+    s = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            s += float(p.grad.detach().norm()) ** 2
+    return s ** 0.5
+
+
+def pairwise_hamming_labels(labels, k_pairs: int = 256, rng=None) -> float:
+    rng = rng or np.random.default_rng(123)
+    n = len(labels)
+    if n < 2:
+        return float("nan")
+    vals = []
+    for _ in range(min(k_pairs, n * (n - 1) // 2)):
+        i, j = rng.choice(n, size=2, replace=False)
+        vals.append(float((labels[i] != labels[j]).mean()))
+    return float(np.mean(vals))
+
+
+class EMA:
+    def __init__(self, model, decay: float):
+        self.decay = decay
+        self.shadow = {n: p.detach().clone()
+                       for n, p in model.state_dict().items()
+                       if p.dtype.is_floating_point}
+
+    @torch.no_grad()
+    def update(self, model):
+        d = self.decay
+        for n, p in model.state_dict().items():
+            if n in self.shadow:
+                self.shadow[n].mul_(d).add_(p.detach(), alpha=1.0 - d)
+
+    @torch.no_grad()
+    def copy_to(self, target):
+        sd = target.state_dict()
+        for n, v in self.shadow.items():
+            sd[n].copy_(v)
+
+
+# ------------------------------- eval --------------------------------
+
+@torch.no_grad()
+def evaluate(backbone, ds, sei, device, val_batch, num_workers):
+    """Sample on the split's real conditioning signals; pooled 6-mer correlation,
+    per-position accuracy, pairwise Hamming, Sei-MSE (paired vs permuted floor)
+    and activity stats, plus a signal/noise sensitivity probe. Always evaluates
+    the FULL split (the RMF/SOTA-native eval set)."""
+    backbone.eval()
+    loader = DataLoader(ds, batch_size=val_batch, shuffle=False,
+                        num_workers=num_workers, drop_last=False)
+
+    kmer = KmerFreq(k=6)
+    gen_labels_all, gt_labels_all = [], []
+    gen_prof_all, real_prof_all = [], []
+    pos_acc_sum, pos_n = 0.0, 0
+    first_batch = None
+
+    for seq, sig in loader:
+        seq = seq.to(device).float()
+        sig = sig[..., :1].to(device).float()
+        if first_batch is None:
+            first_batch = (seq, sig)
+        B, L, C = seq.shape
+        x_in = torch.randn(B, L, C, device=device)
+        idx = backbone(x_in, sig).argmax(-1)            # (B, L)
+        samp = F.one_hot(idx, num_classes=4).to(seq.dtype)
+
+        kmer.update(seq.cpu().numpy(), samp.cpu().numpy())
+        gen_labels_all.append(idx.cpu().numpy())
+        gt_labels_all.append(seq.argmax(-1).cpu().numpy())
+        pos_acc_sum += float((idx == seq.argmax(-1)).float().sum())
+        pos_n += B * L
+        if sei is not None:
+            gen_prof_all.append(sei.get_sei_profile(samp))
+            real_prof_all.append(sei.get_sei_profile(seq))
+
+    gen_labels = np.concatenate(gen_labels_all, 0)
+    gt_labels = np.concatenate(gt_labels_all, 0)
+    base = np.bincount(gen_labels.reshape(-1), minlength=4).astype(float)
+    base /= max(base.sum(), 1)
+
+    out = {
+        "val_kmer_corr": kmer.compute(),
+        "val_pos_acc": pos_acc_sum / max(pos_n, 1),
+        "val_hamming": pairwise_hamming_labels(gen_labels),
+        "val_gt_hamming": pairwise_hamming_labels(gt_labels),
+        "n_eval": int(len(gen_labels)),
+        **{f"val_base_{b}": float(base[i]) for i, b in enumerate(BASES)},
+    }
+
+    if sei is not None:
+        gen_prof = np.concatenate(gen_prof_all, 0)
+        real_prof = np.concatenate(real_prof_all, 0)
+        correct = float(np.mean((gen_prof - real_prof) ** 2))
+        rng = np.random.default_rng(0)
+        rand = float(np.mean([
+            np.mean((gen_prof - real_prof[rng.permutation(len(real_prof))]) ** 2)
+            for _ in range(20)
+        ]))
+        out.update({
+            "val_sei_mse": correct,
+            "val_sei_random": rand,
+            "val_sei_ratio": correct / rand if rand > 0 else 0.0,
+            "val_gen_act_mean": float(gen_prof.mean()),
+            "val_gen_act_std": float(gen_prof.std()),
+            "val_real_act_mean": float(real_prof.mean()),
+            "val_real_act_std": float(real_prof.std()),
+        })
+
+    # signal/noise sensitivity probe on the first batch
+    if first_batch is not None:
+        seq0, sig0 = first_batch
+        B, L, C = seq0.shape
+        x1 = torch.randn(B, L, C, device=device)
+        x2 = torch.randn(B, L, C, device=device)
+        perm = torch.randperm(B, device=device)
+        idx_a = backbone(x1, sig0).argmax(-1)
+        idx_b = backbone(x1, sig0[perm]).argmax(-1)     # same noise, permuted signal
+        idx_c = backbone(x2, sig0).argmax(-1)           # diff noise, same signal
+        out["val_sig_sens"] = float((idx_a != idx_b).float().mean())
+        out["val_noise_sens"] = float((idx_a != idx_c).float().mean())
+
+    backbone.train()
+    return out
+
+
+# ------------------------------- train -------------------------------
+
+def run(cfg):
+    """Train one geometry cell. `cfg` is a flat namespace assembled by src.main
+    from configs/config.yaml + (optionally) a configs/winners.yaml formulation +
+    CLI overrides."""
+    seed_everything(cfg.seed, strict=cfg.strict_determinism)
+
+    run_dir = make_run_dir(cfg.logs_root, cfg.run_name)
+    log = setup_logger(run_dir / "run.log")
+    metrics = JsonlWriter(run_dir / "metrics.jsonl")
+    evals = JsonlWriter(run_dir / "eval.jsonl")
+    test_evals = JsonlWriter(run_dir / "test_eval.jsonl")
+    log.info(f"run_dir = {run_dir}")
+    log.info(f"cfg     = {vars(cfg)}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log.info(f"device  = {device}")
+    if device.type == "cuda":
+        log.info(f"gpu     = {torch.cuda.get_device_name(0)}")
+
+    temps = tuple(float(x) for x in str(cfg.t_list).split(","))
+    if cfg.grad_form and not cfg.sphere and not cfg.simplex:
+        log.warning("--grad-form in PURE AMBIENT space: the unit-direction grad is "
+                    "O(1) and never self-damps; only the bounded one-hot targets keep "
+                    "it from diverging. Watch V_norm/x_norm.")
+
+    spectral_weights = None
+    if cfg.spectral:
+        kappas = ([float(k) for k in str(cfg.kappa_list).split(",")]
+                  if cfg.kappa_list else [cfg.kappa])
+        spectral_weights = [matern_weights_s3(cfg.nu, k, cfg.lmax) for k in kappas]
+        log.info(f"SPECTRAL kernel score on (S^3_+)^L  kappas={kappas}  "
+                 f"nu={cfg.nu}  lmax={cfg.lmax}  eta={cfg.eta}")
+    else:
+        log.info(f"temps={temps}  dist_norm={cfg.dist_norm}  simplex={cfg.simplex}  "
+                 f"sphere={cfg.sphere}  grad_form={cfg.grad_form}")
+
+    train_ds = PromoterDataset(data_dir=cfg.data_dir, split="train", rand_offset=1)
+    val_ds = PromoterDataset(data_dir=cfg.data_dir, split="valid", rand_offset=0)
+    test_ds = PromoterDataset(data_dir=cfg.data_dir, split="test", rand_offset=0)
+    log.info(f"train = {len(train_ds):,}   val = {len(val_ds):,}   test = {len(test_ds):,}")
+
+    g = torch.Generator()
+    g.manual_seed(cfg.seed)
+    train_loader = DataLoader(
+        train_ds, batch_size=cfg.batch, shuffle=True,
+        num_workers=cfg.num_workers, drop_last=True,
+        persistent_workers=cfg.num_workers > 0,
+        pin_memory=device.type == "cuda",
+        generator=g, worker_init_fn=worker_init,
     )
 
-    total_steps = cfg.epochs * len(train_loader)
+    backbone = PromoterBackbone().to(device)
+    n_params = sum(p.numel() for p in backbone.parameters())
+    log.info(f"params  = {n_params:,}  ({n_params/1e6:.2f} M)")
 
-    def lr_lambda(step):
-        if step < cfg.warmup_steps:
-            return float(step) / float(max(1, cfg.warmup_steps))
-        return 1.0
+    betas = tuple(float(x) for x in str(cfg.betas).split(","))
+    opt = torch.optim.AdamW(backbone.parameters(), lr=cfg.lr,
+                            weight_decay=cfg.weight_decay, betas=betas)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lr_lambda=lambda s: lr_lambda(s, cfg.warmup_steps))
 
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optim, lr_lambda)
+    ema = EMA(backbone, decay=cfg.ema_decay)
+    ema_backbone = copy.deepcopy(backbone)
+    for p in ema_backbone.parameters():
+        p.requires_grad_(False)
+    log.info(f"ema     = decay {cfg.ema_decay}")
 
-    use_amp = cfg.device.startswith("cuda")
+    log.info("loading Sei...")
+    sei = SeiEval(data_dir=cfg.data_dir)
+    seq0, _ = next(iter(DataLoader(val_ds, batch_size=4, num_workers=0)))
+    _ = sei.get_sei_profile(seq0.to(device).float())
+    log.info("Sei loaded")
 
-    wandb.init(project=cfg.project, config=vars(cfg), name=cfg.run_name)
-
+    # Coherent (activity-stratified) batches: precompute a per-example Sei
+    # H3K4me3-activity scalar once, then sample each batch from a tau-softmax
+    # neighborhood around a random anchor. The drift/generator are unchanged --
+    # only batch composition differs.
+    if cfg.sei_batch_tau > 0:
+        log.info(f"precomputing coherent-batch key [sei-activity] (tau={cfg.sei_batch_tau})...")
+        key_chunks = []
+        pre_loader = DataLoader(train_ds, batch_size=128, shuffle=False, num_workers=0)
+        for bseq, _bsig in pre_loader:
+            k = torch.as_tensor(sei.get_sei_profile(bseq.to(device).float()),
+                                dtype=torch.float32)
+            key_chunks.append(k)
+        key_bank = torch.cat(key_chunks)
+        sampler = CoherentBatchSampler(key_bank, cfg.batch,
+                                       tau=cfg.sei_batch_tau, seed=cfg.seed)
+        train_loader = DataLoader(
+            train_ds, batch_sampler=sampler, num_workers=cfg.num_workers,
+            persistent_workers=cfg.num_workers > 0,
+            pin_memory=device.type == "cuda", worker_init_fn=worker_init,
+        )
+        log.info(f"coherent batches: key {key_bank.mean():.3f}+-{key_bank.std():.3f} "
+                 f"(n={key_bank.numel()})")
     steps_per_epoch = len(train_loader)
-    print(f"Starting training: {steps_per_epoch} steps per epoch.")
+    log.info(f"steps/epoch = {steps_per_epoch}  total = {steps_per_epoch*cfg.epochs:,}")
 
-    t0 = time.time()
+    import wandb
+    run_name = cfg.wandb_run_name or run_dir.name
+    wandb_run = wandb.init(project=cfg.wandb_project, entity=cfg.wandb_entity,
+                           name=run_name, dir=str(run_dir),
+                           mode=cfg.wandb_mode, config=vars(cfg))
+    log.info(f"wandb   = {cfg.wandb_mode}  {cfg.wandb_project}/{run_name}")
+
+    def do_eval(epoch, step):
+        ema.copy_to(ema_backbone)
+        e = evaluate(ema_backbone, val_ds, sei, device, cfg.val_batch, cfg.num_workers)
+        e["epoch"] = epoch
+        e["step"] = step
+        # satisficing objective (val only): reach the k-mer floor, then minimize sei.
+        if "val_sei_ratio" in e:
+            f = cfg.score_kmer_floor
+            k = e["val_kmer_corr"]
+            e["val_paper_score"] = (k if k < f
+                                    else f + (1.0 - e["val_sei_ratio"]) + 0.1 * (k - f))
+        evals.write(**e)
+        wandb_run.log({f"eval/{k}": v for k, v in e.items()
+                       if k not in ("epoch", "step")} | {"epoch": epoch, "step": step})
+        sei_s = (f"sei {e['val_sei_mse']:.4f}/rand {e['val_sei_random']:.4f} "
+                 f"(ratio {e['val_sei_ratio']:.2f})  "
+                 f"act {e['val_gen_act_mean']:.3f}+-{e['val_gen_act_std']:.3f}"
+                 f"/{e['val_real_act_mean']:.3f}+-{e['val_real_act_std']:.3f}  "
+                 if "val_sei_mse" in e else "")
+        log.info(f"EVAL ep {epoch:3d}  kmer {e['val_kmer_corr']:.4f}  "
+                 f"pos_acc {e['val_pos_acc']:.4f}  "
+                 f"hamm {e['val_hamming']:.3f}/{e['val_gt_hamming']:.3f}  "
+                 f"sigD {e.get('val_sig_sens', 0):.3f} noiseD {e.get('val_noise_sens', 0):.3f}  "
+                 f"{sei_s}n={e['n_eval']}")
+        return e
+
+    best = {"sei": float("inf"), "kmer": 0.0, "score": float("-inf"),
+            "score_epoch": 0, "sei_epoch": 0, "kmer_epoch": 0}
+    best_state, best_sei_state, best_kmer_state = {}, {}, {}
+
+    def _snap(dst):
+        dst.clear()
+        dst.update({k: v.detach().cpu().clone()
+                    for k, v in ema_backbone.state_dict().items()})
+
+    def do_test_eval(epoch, step, tag):
+        """Test-set (chr8/9) eval -- REPORTING ONLY, never used for selection.
+        Assumes ema_backbone already holds the weights to evaluate."""
+        te = evaluate(ema_backbone, test_ds, sei, device, cfg.val_batch, cfg.num_workers)
+        te = {("test_" + k[4:]) if k.startswith("val_") else k: v for k, v in te.items()}
+        te["epoch"] = epoch
+        te["step"] = step
+        te["tag"] = tag
+        test_evals.write(**te)
+        wandb_run.log({f"test/{k}": v for k, v in te.items()
+                       if k not in ("epoch", "step", "tag")}
+                      | {"epoch": epoch, "step": step})
+        return te
+
+    def track_best(e):
+        if "val_sei_mse" in e and e["val_sei_mse"] < best["sei"]:
+            best["sei"] = e["val_sei_mse"]
+            best["sei_epoch"] = e["epoch"]
+            wandb_run.summary["best_val_sei_mse"] = best["sei"]
+            wandb_run.summary["best_sei_epoch"] = e["epoch"]
+            _snap(best_sei_state)
+        if e["epoch"] > cfg.best_kmer_min_epoch and e["val_kmer_corr"] > best["kmer"]:
+            best["kmer"] = e["val_kmer_corr"]
+            best["kmer_epoch"] = e["epoch"]
+            wandb_run.summary["best_kmer_corr"] = best["kmer"]
+            wandb_run.summary["best_kmer_epoch"] = e["epoch"]
+            _snap(best_kmer_state)
+        if e.get("val_paper_score", float("-inf")) > best["score"]:
+            best["score"] = e["val_paper_score"]
+            best["score_epoch"] = e["epoch"]
+            wandb_run.summary["paper_score"] = best["score"]
+            wandb_run.summary["paper_score_epoch"] = e["epoch"]
+            wandb_run.summary["kmer_at_best_score"] = e["val_kmer_corr"]
+            wandb_run.summary["sei_at_best_score"] = e.get("val_sei_mse")
+            wandb_run.summary["sei_ratio_at_best_score"] = e.get("val_sei_ratio")
+            _snap(best_state)
+
     global_step = 0
+    t0 = time.time()
+    do_eval(0, 0)
 
-    best_val_metric = float("-inf")
-    best_val_step = 0
-    num_bad_evals = 0
-    stop_training = False
+    try:
+        for epoch in range(1, cfg.epochs + 1):
+            backbone.train()
+            for seq, sig in train_loader:
+                seq = seq.to(device, non_blocking=True).float()
+                sig = sig[..., :1].to(device, non_blocking=True).float()
+                B = seq.shape[0]
+                x_in = torch.randn(B, SEQ_LEN, ALPHA, device=device)
 
-    best_ema_state = None
-    best_val_metrics = None
+                logits = backbone(x_in, sig)
+                if cfg.spectral:
+                    loss, info = drift_loss_sphere_spectral(
+                        logits, seq, spectral_weights, eta=cfg.eta)
+                elif cfg.sphere:
+                    loss, info = drift_loss_sphere(
+                        logits, seq, temps, dist_norm=cfg.dist_norm,
+                        grad_form=cfg.grad_form)
+                else:
+                    x = F.softmax(logits, -1) if cfg.simplex else logits
+                    loss, info = drift_loss(
+                        x.reshape(B, SEQ_LEN * ALPHA), seq.reshape(B, SEQ_LEN * ALPHA),
+                        temps, dist_norm=cfg.dist_norm, grad_form=cfg.grad_form)
 
-    for epoch in range(1, cfg.epochs + 1):
-        for batch in train_loader:
-            global_step += 1
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = total_grad_norm(backbone)
+                if cfg.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(backbone.parameters(), cfg.grad_clip)
+                opt.step()
+                sched.step()
+                ema.update(backbone)
+                global_step += 1
 
-            target_x = batch["sequence"].float().to(cfg.device)
-            signal = batch[cfg.signal_key].float().to(cfg.device)
+                if global_step % cfg.log_every == 0:
+                    rec = {"step": global_step, "epoch": epoch,
+                           "loss": info["loss"], "V_norm": info["V_norm"],
+                           "x_norm": info["x_norm"], "grad_norm": gn,
+                           "lr": opt.param_groups[0]["lr"], "wall_s": time.time() - t0}
+                    metrics.write(**rec)
+                    wandb_run.log({f"train/{k}": v for k, v in rec.items()
+                                   if k not in ("epoch", "step")}
+                                  | {"step": global_step, "epoch": epoch})
+                    log.info(f"ep {epoch:3d} step {global_step:6d}  "
+                             f"loss {rec['loss']:.4e}  V {rec['V_norm']:.3f}  "
+                             f"grad {gn:.2e}  lr {rec['lr']:.2e}  ({rec['wall_s']:.0f}s)")
 
-            loss, stats = model.get_loss(target_x=target_x, signal=signal)
+            if epoch % cfg.eval_every_epochs == 0 or epoch == cfg.epochs:
+                track_best(do_eval(epoch, global_step))
+                if cfg.test_eval_every_epochs > 0 and epoch % cfg.test_eval_every_epochs == 0:
+                    do_test_eval(epoch, global_step, tag="periodic")
 
-            if not torch.isfinite(loss):
-                raise RuntimeError("Loss is not finite")
+        # FINAL test-set eval on the three selected checkpoints (in memory, not
+        # disk): best val paper-score, lowest val Sei-MSE, highest val k-mer.
+        def _final_test(state, ep, tag, suffix):
+            if not state:
+                return
+            ema_backbone.load_state_dict({k: v.to(device) for k, v in state.items()})
+            te = do_test_eval(ep, global_step, tag=tag)
+            for k in ("kmer_corr", "sei_mse", "sei_ratio"):
+                if f"test_{k}" in te:
+                    wandb_run.summary[f"test_{k}_at_{suffix}"] = te[f"test_{k}"]
+            log.info(f"TEST@{suffix} (val ep {ep}): "
+                     f"kmer {te.get('test_kmer_corr', float('nan')):.4f}  "
+                     f"sei {te.get('test_sei_mse', float('nan')):.4f}  "
+                     f"ratio {te.get('test_sei_ratio', float('nan')):.3f}")
 
-            optim.zero_grad(set_to_none=True)
-            loss.backward()
-
-            if cfg.grad_clip is not None:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), cfg.grad_clip
-                )
-            else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), float("inf")
-                )
-
-            optim.step()
-            scheduler.step()
-            update_ema(model, ema_model, cfg.ema_decay)
-
-            do_log = (global_step % cfg.log_every == 0) or (global_step == 1)
-            do_eval = (global_step % cfg.eval_every == 0) or (
-                epoch == cfg.epochs and global_step % steps_per_epoch == 0
-            )
-
-            if do_log or do_eval:
-                log_dict = {
-                    "step": global_step,
-                    "epoch": epoch,
-                }
-
-                if do_log:
-                    dt = time.time() - t0
-                    log_dict["loss"] = loss.item()
-                    log_dict["lr"] = optim.param_groups[0]["lr"]
-                    log_dict["grad_norm"] = float(grad_norm)
-                    log_dict["time_sec"] = dt
-
-                    for k, v in stats.items():
-                        if isinstance(v, torch.Tensor) and v.numel() == 1:
-                            log_dict[k] = v.item()
-
-                    if not do_eval:
-                        def _g(key, default=float("nan")):
-                            v = stats.get(key, default)
-                            return v.item() if isinstance(v, torch.Tensor) else v
-
-                        print(
-                            f"Step {global_step}/{total_steps} | "
-                            f"Loss: {loss.item():.4e} | "
-                            f"d+: {_g('dist_pos_mean'):.4f} | "
-                            f"d-: {_g('dist_neg_mean'):.4f} | "
-                            f"k+: {_g('k_pos_mean'):.3e} | "
-                            f"k-: {_g('k_neg_mean'):.3e} | "
-                            f"k-/k+: {_g('k_neg_over_k_pos_mean'):.2f} | "
-                            f"V+: {_g('V_pos_norm_mean'):.3e} | "
-                            f"V-: {_g('V_neg_norm_mean'):.3e} | "
-                            f"cos(V+,V-): {_g('V_pos_neg_cos_mean'):.3f} | "
-                            f"V_pre: {_g('V_norm_before_mean'):.3e} | "
-                            f"V_post: {_g('V_norm_after_mean'):.3e} | "
-                            f"|grad|: {float(grad_norm):.3e} | "
-                            f"LR: {log_dict['lr']:.2e}"
-                        )
-
-                if do_eval:
-                    print(f"\n--- Eval at step {global_step}, epoch {epoch} ---")
-
-                    val_metrics = evaluate_promoter_model(
-                        model=ema_model.net,
-                        dataloader=val_loader,
-                        device=cfg.device,
-                        forward_fn=lambda net, batch: net(
-                            torch.randn(
-                                batch[cfg.signal_key].shape[0],
-                                batch[cfg.signal_key].shape[1],
-                                ema_model.dim_noise,
-                                device=batch[cfg.signal_key].device,
-                            ),
-                            batch[cfg.signal_key],
-                        ),
-                    )
-
-                    log_dict.update({f"val/{k}": v for k, v in val_metrics.items()})
-
-                    print(
-                        "Val -> "
-                        + " | ".join(f"{k}: {v:.4f}" for k, v in val_metrics.items())
-                    )
-
-                    metric_name = cfg.early_stop_metric
-                    if metric_name not in val_metrics:
-                        raise KeyError(
-                            f"Early stop metric '{metric_name}' not found in val_metrics. "
-                            f"Available keys: {list(val_metrics.keys())}"
-                        )
-
-                    current_val_metric = float(val_metrics[metric_name])
-                    improved = current_val_metric > (
-                        best_val_metric + cfg.early_stop_min_delta
-                    )
-
-                    if improved:
-                        best_val_metric = current_val_metric
-                        best_val_step = global_step
-                        num_bad_evals = 0
-
-                        best_ema_state = {
-                            k: v.detach().cpu().clone()
-                            for k, v in ema_model.state_dict().items()
-                        }
-                        best_val_metrics = dict(val_metrics)
-
-                        print(
-                            f"New best val/{metric_name}: {best_val_metric:.6f} "
-                            f"at step {best_val_step}"
-                        )
-                    else:
-                        num_bad_evals += 1
-                        print(
-                            f"No improvement in val/{metric_name}. "
-                            f"Best: {best_val_metric:.6f} at step {best_val_step} | "
-                            f"Current: {current_val_metric:.6f} | "
-                            f"Patience: {num_bad_evals}/{cfg.early_stop_patience}"
-                        )
-
-                    log_dict["best_val_metric"] = best_val_metric
-                    log_dict["best_val_step"] = best_val_step
-                    log_dict["early_stop/patience_used"] = num_bad_evals
-                    log_dict["early_stop/patience_left"] = (
-                        cfg.early_stop_patience - num_bad_evals
-                    )
-
-                    if num_bad_evals >= cfg.early_stop_patience:
-                        print(
-                            f"Early stopping triggered: no improvement in "
-                            f"val/{metric_name} for {cfg.early_stop_patience} evals."
-                        )
-                        log_dict["early_stop/triggered"] = 1
-                        stop_training = True
-                    else:
-                        log_dict["early_stop/triggered"] = 0
-
-                wandb.log(log_dict)
-                t0 = time.time()
-
-            if stop_training:
-                break
-
-        if stop_training:
-            break
-
-
-    # Final test evaluation using best validation EMA model.
-    if test_loader is not None and best_ema_state is not None:
-        print(
-            f"\n--- Final test evaluation using best EMA model "
-            f"from step {best_val_step} ---"
-        )
-
-        ema_model.load_state_dict(best_ema_state)
-        ema_model.to(cfg.device)
-        ema_model.eval()
-
-        test_metrics = evaluate_promoter_model(
-            model=ema_model.net,
-            dataloader=test_loader,
-            device=cfg.device,
-            forward_fn=lambda net, batch: net(
-                torch.randn(
-                    batch[cfg.signal_key].shape[0],
-                    batch[cfg.signal_key].shape[1],
-                    ema_model.dim_noise,
-                    device=batch[cfg.signal_key].device,
-                ),
-                batch[cfg.signal_key],
-            ),
-        )
-
-        print(
-            "Test -> "
-            + " | ".join(f"{k}: {v:.4f}" for k, v in test_metrics.items())
-        )
-
-        log_dict = {
-            "best_val_metric": best_val_metric,
-            "best_val_step": best_val_step,
-        }
-
-        if best_val_metrics is not None:
-            log_dict.update({f"best_val/{k}": v for k, v in best_val_metrics.items()})
-
-        log_dict.update({f"test/{k}": v for k, v in test_metrics.items()})
-
-        wandb.log(log_dict)
-
-    elif test_loader is not None:
-        print("\nNo best EMA state was saved, so test evaluation was skipped.")
-
-    wandb.finish()
+        _final_test(best_state, best["score_epoch"], "best_val", "best_val")
+        _final_test(best_sei_state, best["sei_epoch"], "best_sei", "best_sei")
+        _final_test(best_kmer_state, best["kmer_epoch"], "best_kmer", "best_kmer")
+    finally:
+        metrics.close()
+        evals.close()
+        test_evals.close()
+        wandb_run.finish()
+        log.info(f"DONE  best kmer {best['kmer']:.4f}  best sei {best['sei']:.4f}")

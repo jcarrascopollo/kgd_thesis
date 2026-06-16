@@ -1,12 +1,6 @@
-wandb/*
-wandb_eval_frames/*
-artifacts/*
-tools/*
-data/*
-jobs/*
-__pycache__/*
-*/__pycache__/*
+__pycache__/
 *.pt
-*.pth
 *.log
-*.ckpt
+results/
+wandb/
+.DS_Store

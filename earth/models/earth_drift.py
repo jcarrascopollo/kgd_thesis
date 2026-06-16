@@ -1,138 +1,136 @@
 from __future__ import annotations
 
-from typing import Iterable
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
+import drift_core as dc
+from models.kernels_spectral import TabulatedMaternS2
 
 
-def sphere_normalize(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    return x / x.norm(dim=-1, keepdim=True).clamp_min(eps)
+class EarthDrift(nn.Module):
+    """
+    Drift model for the Earth (S^2) experiment.
 
+    drift_type:
+      - "euclidean": double-softmax drift in ambient R^3. The generator output
+        is a raw R^3 point during training and projected to S^2 only for
+        sampling/evaluation.
+      - "sphere": double-softmax drift with geodesic distance and log/exp maps.
+      - "spectral": Nadaraya-Watson kernel score with the table-backed spectral
+        Matern kernel, summed over the matern_kappas lengthscale ladder.
+    """
 
-class EuclideanDrift(nn.Module):
     def __init__(
         self,
         backbone: nn.Module,
         dim_noise: int = 3,
         device: str | torch.device = "cpu",
         *,
-        temp: float = 0.35,
-        max_step: float = 1.0,
-        ignore_self_neg: bool = True,
+        drift_type: str = "sphere",
+        temps=(0.02, 0.05, 0.2),
+        dist_norm: bool = True,
+        grad_form: bool = True,
+        kernel: str = "laplace",
+        drop_T: bool = True,
+        max_step: float | None = 1.0,
         eps: float = 1e-8,
-        use_grad_form: bool = False,
-        kernel_type: str = "gaussian",  # "gaussian" or "laplace"
+        # spectral-only
+        matern_nu: float = 2.5,
+        matern_kappas=(1.0, 2.0, 4.0),
+        matern_tables: str = "matern_tables.pt",
+        spec_norm: bool = False,
     ):
         super().__init__()
+        if drift_type not in ("euclidean", "sphere", "spectral"):
+            raise ValueError(f"Unknown drift_type: {drift_type}")
+        if kernel not in ("laplace", "gauss"):
+            raise ValueError(f"Unknown kernel: {kernel}")
+
         self.net = backbone
         self.dim_noise = dim_noise
         self.device = device
-        self.temp = float(temp)
-        self.max_step = float(max_step)
-        self.ignore_self_neg = ignore_self_neg
+        self.drift_type = drift_type
+        self.temps = tuple(float(t) for t in temps)
+        self.dist_norm = bool(dist_norm)
+        self.grad_form = bool(grad_form)
+        self.kernel = kernel
+        self.drop_T = bool(drop_T)
+        self.max_step = None if max_step is None else float(max_step)
         self.eps = eps
-        self.use_grad_form = use_grad_form
-        self.kernel_type = kernel_type
+        self.spec_norm = bool(spec_norm)
 
+        if drift_type == "spectral":
+            self.spectral_kernels = nn.ModuleList(
+                TabulatedMaternS2(
+                    nu=float(matern_nu),
+                    kappa=float(kappa),
+                    table_path=matern_tables,
+                )
+                for kappa in matern_kappas
+            )
+        else:
+            self.spectral_kernels = None
+
+    # ------------------------------------------------------------------ sampling
     def sample(self, batch_size: int, mode: str = "train", device=None):
         device = device or self.device
         z = torch.randn(batch_size, self.dim_noise, device=device)
         x = self.net(z)
-        if mode == "sample":
-            return sphere_normalize(x, self.eps)
-        return x
+        if self.drift_type == "euclidean":
+            # ambient during training; projected to the sphere only for eval
+            if mode == "sample":
+                return dc.sphere_normalize(x, self.eps)
+            return x
+        return dc.sphere_normalize(x, self.eps)
 
-    def compute_V(
-        self,
-        X: torch.Tensor,
-        X_pos: torch.Tensor,
-        X_neg: torch.Tensor,
-        sigma: float,
-    ) -> torch.Tensor:
-        dist_pos = torch.cdist(X, X_pos)  # [B, B]
-        dist_neg = torch.cdist(X, X_neg)  # [B, B]
+    # ------------------------------------------------------------------ drift
+    def _clamp_step(self, V: torch.Tensor) -> torch.Tensor:
+        """Per-sample cap on the step norm (caps large steps, leaves small
+        ones); guards the sphere exp-map from wrapping."""
+        if self.max_step is None:
+            return V
+        V_norm = V.norm(dim=-1, keepdim=True)
+        return V * (self.max_step / V_norm.clamp_min(self.max_step))
 
-        if self.kernel_type == "gaussian":
-            k_pos = torch.exp(-0.5 * (dist_pos / sigma) ** 2)
-            k_neg = torch.exp(-0.5 * (dist_neg / sigma) ** 2)
-        elif self.kernel_type == "laplace":
-            k_pos = torch.exp(-(dist_pos / sigma))
-            k_neg = torch.exp(-(dist_neg / sigma))
-        else:
-            raise ValueError(f"Unknown kernel_type: {self.kernel_type}")
-
-        if self.ignore_self_neg and X.shape[0] == X_neg.shape[0]:
-            eye = torch.eye(X.shape[0], device=X.device, dtype=torch.bool)
-            k_neg = k_neg.masked_fill(eye, 0.0)
-
-        diff_pos = X_pos.unsqueeze(0) - X.unsqueeze(1)  # [B, B, D]
-        diff_neg = X_neg.unsqueeze(0) - X.unsqueeze(1)  # [B, B, D]
-
-        if self.use_grad_form:
-            if self.kernel_type == "gaussian":
-                grad_k_pos = k_pos.unsqueeze(-1) * diff_pos / (sigma**2)
-                grad_k_neg = k_neg.unsqueeze(-1) * diff_neg / (sigma**2)
-
-            elif self.kernel_type == "laplace":
-                inv_dist_pos = 1.0 / dist_pos.clamp_min(self.eps)
-
-                if self.ignore_self_neg and X.shape[0] == X_neg.shape[0]:
-                    eye = torch.eye(X.shape[0], device=X.device, dtype=torch.bool)
-                    dist_neg_safe = dist_neg.masked_fill(eye, 1.0)
-                else:
-                    dist_neg_safe = dist_neg
-
-                inv_dist_neg = 1.0 / dist_neg_safe.clamp_min(self.eps)
-
-                grad_k_pos = (
-                    k_pos.unsqueeze(-1) * diff_pos * inv_dist_pos.unsqueeze(-1) / sigma
-                )
-                grad_k_neg = (
-                    k_neg.unsqueeze(-1) * diff_neg * inv_dist_neg.unsqueeze(-1) / sigma
-                )
-
-            V_pos = grad_k_pos.sum(dim=1) / k_pos.sum(dim=1, keepdim=True).clamp_min(
-                self.eps
-            )
-            V_neg = grad_k_neg.sum(dim=1) / k_neg.sum(dim=1, keepdim=True).clamp_min(
-                self.eps
-            )
-        else:
-            V_pos = (k_pos.unsqueeze(-1) * diff_pos).sum(dim=1) / k_pos.sum(
-                dim=1, keepdim=True
-            ).clamp_min(self.eps)
-
-            V_neg = (k_neg.unsqueeze(-1) * diff_neg).sum(dim=1) / k_neg.sum(
-                dim=1, keepdim=True
-            ).clamp_min(self.eps)
-
-        V = V_pos - V_neg
-
-        stats = {
-            "dist_pos_mean": dist_pos.mean(),
-            "dist_neg_mean": dist_neg.mean(),
-            "k_pos_mean": k_pos.mean(),
-            "k_neg_mean": k_neg.mean(),
-            "V_pos_norm_mean": V_pos.norm(dim=-1).mean(),
-            "V_neg_norm_mean": V_neg.norm(dim=-1).mean(),
-            "V_norm_mean": V.norm(dim=-1).mean(),
-        }
-        return V, stats
-
-    def get_loss(self, X_pos: torch.Tensor) -> torch.Tensor:
+    def get_loss(self, X_pos: torch.Tensor):
         X = self.sample(batch_size=X_pos.shape[0], mode="train", device=X_pos.device)
         X_neg = X
 
         with torch.no_grad():
-            V, stats = self.compute_V(X, X_pos, X_neg, sigma=self.temp)
-            V_norm = V.norm(dim=-1, keepdim=True)
-            V = V * (self.max_step / V_norm.clamp_min(self.max_step))
-            X_tgt = X + V
+            if self.drift_type == "euclidean":
+                V = dc.compute_V_multi(
+                    X, X_pos, X_neg, self.temps,
+                    dist_norm=self.dist_norm, grad_form=self.grad_form,
+                    kernel=self.kernel, drop_T=self.drop_T,
+                )
+                V = self._clamp_step(V)
+                X_tgt = X + V
+            elif self.drift_type == "sphere":
+                V = dc.compute_V_sphere_multi(
+                    X, X_pos, X_neg, self.temps,
+                    dist_norm=self.dist_norm, grad_form=self.grad_form,
+                    kernel=self.kernel, drop_T=self.drop_T, eps=self.eps,
+                )
+                V = self._clamp_step(V)
+                X_tgt = dc.sphere_exp(X, V, self.eps)
+            else:  # spectral
+                V = dc.compute_V_spectral_multi(
+                    X, X_pos, X_neg, self.spectral_kernels,
+                    norm_scale=self.spec_norm, eps=self.eps,
+                )
+                V = self._clamp_step(V)
+                X_tgt = dc.sphere_exp(X, V, self.eps)
 
-        stats["X_norm_mean"] = X.norm(dim=-1).mean()
-        stats["X_tgt_norm_mean"] = X_tgt.norm(dim=-1).mean()
+        if self.drift_type == "euclidean":
+            residual = X - X_tgt
+        else:
+            residual = dc.sphere_log(X, X_tgt, self.eps)
 
-        residual = X - X_tgt
         loss = residual.pow(2).sum(dim=-1).mean()
+
+        stats = {
+            "V_norm_mean": V.norm(dim=-1).mean(),
+            "X_norm_mean": X.norm(dim=-1).mean(),
+            "X_tgt_norm_mean": X_tgt.norm(dim=-1).mean(),
+        }
         return loss, stats

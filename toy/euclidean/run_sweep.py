@@ -1,4 +1,4 @@
-"""Run the (method × ν × seed) grid for Fig. 4 and write a single
+"""Run the (method × ν × seed) grid for Fig. 5.2 and write a single
 results/swissroll/paper-fig/metrics.json that make_paper_fig.py reads.
 
 All hyperparameters come from config.yml. Only the three sweep axes

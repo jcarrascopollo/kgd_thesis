@@ -1,4 +1,4 @@
-"""Training loop for one Fig. 4 cell.
+"""Training loop for one Fig. 5.2 cell.
 
 Used by run_sweep.py. Reads everything from a config dict (see config.yml),
 takes per-snapshot metrics, returns the snapshot list.

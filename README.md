@@ -10,12 +10,11 @@ notebook that demonstrates kernel-gradient drifting on a 2-D toy.
 
 ```
 demo.ipynb  self-contained intro notebook (no data, CPU/MPS)
-toy/        synthetic experiments (Tab. 1, Fig. 3, Figs. 4-8 appendix)
-  euclidean/    Matérn-ν sweep on R^2 (Fig. 3)
-  geometric/    Sphere / hyperboloid drifts (Tab. 1 + Figs. 4-8 appendix)
-earth/      Earth-event experiments on S^2 (Tab. 2)
-dna/        Promoter DNA experiments (Tab. 3)
-qm9/        QM9 molecule generation (Tab. 4) — code not yet released
+toy/        synthetic experiments 
+  euclidean/    Matérn-ν sweep on R^2 (Fig. 5.2)
+  geometric/    Sphere / hyperboloid drifts (Tab. 5.1 + Fig. 5.1)
+earth/      Earth-event experiments on S^2 (Tab. 5.2 / Tab. 5.5)
+dna/        Promoter DNA experiments (Tab. 5.4)
 environment.yml   conda env shared by all folders
 ```
 
@@ -25,7 +24,7 @@ Each subfolder has its own `README` with reproduction commands.
 
 ```bash
 conda env create -f environment.yml
-conda activate cat-drift
+conda activate kgd
 ```
 
 The same environment is used for `toy/`, `earth/`, and `dna/`.
@@ -68,7 +67,7 @@ The promoter dataset is from Stark et al. (2024) and is hosted on Zenodo:
 https://zenodo.org/records/7943307
 ```
 
-Download the four files and place them under `dna/data/dna_promoter/`:
+Download the promoter files and place them under `dna/data/dna_promoter/`:
 
 ```
 dna/data/dna_promoter/
@@ -76,6 +75,16 @@ dna/data/dna_promoter/
   FANTOM_CAT.lv3_robust.tss.sortedby_fantomcage.hg38.v4.tsv
   agg.plus.bw.bedgraph.bw
   agg.minus.bw.bedgraph.bw
+```
+
+Evaluation also needs the pretrained Sei model (Chen et al., 2022) from the
+[Sei framework](https://github.com/FunctionLab/sei-framework); place these in
+the same directory:
+
+```
+dna/data/dna_promoter/
+  best.sei.model.pth.tar
+  target.sei.names
 ```
 
 The path is configurable via `data.data_dir` in `dna/configs/config.yaml`
@@ -91,12 +100,12 @@ No external data — synthetic samplers live in
 All numbers below are reproduced from the paper. Each table is followed by
 the precise command. Subfolder READMEs document every flag.
 
-### Tab. 1 — Synthetic geometric (Laplace kernel, mean ± std over 3 seeds)
+### Tab. 5.1 — Synthetic geometric (Laplace kernel, mean ± std over 3 seeds)
 
 `SW` is sliced Wasserstein-2 (lower is better); `Tile` is black-square
 accuracy on checkerboard targets (higher is better). **Bold** = best per row.
 
-| Dataset      | Manifold    | Metric | Eucl. Base    | Eucl. Gradient    | Manif. Original | Manif. Base (ours) |
+| Dataset      | Manifold    | Metric | Ambient. Disp    | Ambient. Gradient    | Manif. Disp | Manif. Gradient  |
 | ------------ | ----------- | ------ | ------------- | ----------------- | --------------- | ------------------ |
 | Checkerboard | Sphere      | SW ↓   | 0.031 ± 0.009 | 0.012 ± 0.000     | 0.032 ± 0.008   | **0.011 ± 0.002**  |
 | Checkerboard | Sphere      | Tile ↑ | 0.76 ± 0.03   | 0.86 ± 0.01       | 0.80 ± 0.04     | **0.87 ± 0.01**    |
@@ -108,12 +117,12 @@ accuracy on checkerboard targets (higher is better). **Bold** = best per row.
 ```bash
 cd toy/geometric
 SEEDS="0 1 2" bash run_all.sh
-python make_compare_fig.py            # Fig. 4 (appendix)
-python make_compare_fig_main.py       # Tab. 1 numbers
-python make_evolution_grid.py         # Figs. 5-8 (appendix)
+python make_compare_fig.py            # Fig. 5.1 
+python make_compare_fig_main.py       # Tab. 5.1 numbers
+python make_evolution_grid.py         # (Paper appendix)
 ```
 
-### Fig. 3 — Matérn ν sweep on R² (C2ST ↓)
+### Fig. 5.2 — Matérn ν sweep on R² (C2ST ↓)
 
 Sweep over `methods × ν × 3 seeds` on the Euclidean swissroll task; the
 figure is the headline output (no companion table in the paper).
@@ -121,54 +130,72 @@ figure is the headline output (no companion table in the paper).
 ```bash
 cd toy/euclidean
 python run_sweep.py
-python make_paper_fig.py              # Fig. 3
+python make_paper_fig.py              # Fig. 5.2
 ```
 
-### Tab. 2 — Earth (S²), MMD ↓
+### Tab. 5.2 — Earth (S²), MMD ↓
 
-8 formulations × 4 datasets. The first row is the Euclidean Laplace drift
-baseline from Deng et al. (2026); remaining rows are our gradient,
+9 formulations × 4 datasets (mean over 3 seeds). The first row is the Euclidean
+Laplace drift baseline from Deng et al. (2026); remaining rows are our gradient,
 spherical, and spectral extensions. Hyperparameters per cell are committed in
-`earth/configs/winners.yaml`. **Bold** = best per dataset.
+`earth/configs/winners.yaml`. **Bold** = best per dataset. The full table with
+Sinkhorn / NN1 and std is in `earth/README.md`.
 
 | Formulation                     | Volcano   | Earthquake | Fire      | Flood     |
 | ------------------------------- | --------- | ---------- | --------- | --------- |
-| Euclidean Laplace (Deng et al.) | 0.146     | 0.044      | 0.036     | 0.064     |
-| Euclidean Laplace Gradient      | 0.128     | 0.038      | 0.030     | 0.067     |
-| Euclidean Gaussian Gradient     | 0.143     | 0.047      | 0.048     | 0.072     |
-| Spherical Laplace               | 0.113     | 0.043      | 0.049     | 0.064     |
-| Spherical Laplace Gradient      | 0.113     | 0.056      | 0.047     | **0.053** |
-| Spherical Gaussian Gradient     | **0.112** | 0.158      | 0.039     | 0.058     |
-| Spectral (ν = 2.5)              | 0.126     | **0.037**  | **0.029** | 0.070     |
-| Spectral (ν = ∞)                | 0.137     | 0.046      | 0.035     | 0.074     |
+| Euclidean Laplace (Deng et al.) | 0.121     | 0.039      | 0.031     | 0.058     |
+| Euclidean Laplace Gradient      | 0.105     | 0.036      | 0.028     | 0.048     |
+| Euclidean Gaussian Gradient     | 0.140     | **0.033**  | **0.027** | 0.052     |
+| Spherical Laplace               | 0.116     | 0.045      | 0.028     | 0.062     |
+| Spherical Laplace Gradient      | 0.115     | 0.037      | 0.029     | 0.058     |
+| Spherical Gaussian Gradient     | **0.094** | 0.034      | 0.028     | 0.051     |
+| Spectral (ν = 0.5)              | 0.112     | 0.035      | 0.030     | 0.052     |
+| Spectral (ν = 2.5)              | 0.104     | 0.048      | 0.029     | **0.045** |
+| Spectral (ν = ∞)                | 0.142     | 0.043      | 0.041     | 0.055     |
 
-Reproduce a single cell (5 seeds):
+Reproduce a single cell (3 seeds); each run writes `results/<run_name>.json`,
+then average the final test MMD over the seeds:
 
 ```bash
 cd earth
-python -m src.eval \
-  --formulation sphere-laplace-gradient --dataset volcano \
-  --seeds 0 1 2 3 4 \
-  --save_json results/sphere-laplace-gradient_volcano.json
+for s in 0 1 2; do
+  python -m src.main --formulation sphere-laplace-gradient --dataset volcano --seed $s
+done
 ```
 
-### Tab. 3 — Promoter DNA, k-mer correlation ↑
+### Tab. 5.4 — Promoter DNA (Sei MSE ↓, 6-mer correlation ↑)
 
-Drifting hyperparameters per formulation are
-committed in `dna/configs/winners.yaml`.
+Sei activity MSE (lower is better) and 6-mer correlation (higher is better),
+mean ± std over 3 seeds at the best-k-mer checkpoint. Flow-based baselines show
+their 1-NFE results. **Bold** = best among the drifting (ours) variants;
+hyperparameters per formulation are committed in `dna/configs/winners.yaml`.
 
-| Method                      | k-mer Corr ↑ |
-| --------------------------- | ------------ |
-| Spherical Laplace           | 0.879        |
-| Spherical Gaussian Gradient | **0.905**    |
-| Spherical Laplace Gradient  | 0.888        |
+| Method                              | 6-mer Corr ↑    | Sei MSE ↓         |
+| ----------------------------------- | --------------- | ----------------- |
+| _Flow distillation (1-NFE)_         |                 |                   |
+| G-ESD + v-pred                      | 0.13            | 0.055             |
+| G-LSD + v-pred                      | 0.73            | 0.046             |
+| G-PSD + v-pred                      | 0.82            | 0.035             |
+| E-RMF + v-pred                      | 0.96 ± 0.00     | 0.031 ± 0.001     |
+| E-RMF + x-pred                      | 0.96 ± 0.01     | 0.030 ± 0.000     |
+| S-RMF + v-pred                      | 0.93 ± 0.02     | 0.030 ± 0.001     |
+| S-RMF + x-pred                      | 0.84 ± 0.03     | 0.030 ± 0.001     |
+| L-RMF + v-pred                      | 0.85 ± 0.01     | 0.027 ± 0.001     |
+| L-RMF + x-pred                      | 0.88 ± 0.00     | 0.027 ± 0.001     |
+| _Drifting (ours)_                   |                 |                   |
+| Ambient Displacement (Deng et al.)  | 0.56 ± 0.03     | 0.044 ± 0.001     |
+| Ambient Gradient                    | 0.62 ± 0.01     | **0.032 ± 0.001** |
+| Simplex Displacement                | 0.70 ± 0.10     | 0.047 ± 0.004     |
+| Simplex Gradient                    | 0.82 ± 0.02     | 0.045 ± 0.004     |
+| Sphere Displacement                 | 0.78 ± 0.08     | 0.044 ± 0.004     |
+| Sphere Gradient                     | **0.84 ± 0.04** | 0.043 ± 0.002     |
 
-Train a single recipe end-to-end (val/test k-mer correlation is logged
-during training):
+Train the headline recipe end-to-end (val/test Sei MSE + k-mer correlation are
+logged during training):
 
 ```bash
 cd dna
-python -m src.main --formulation sphere-laplace-gradient
+python -m src.main --formulation sphere-grad
 ```
 
 ## 📄 License

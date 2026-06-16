@@ -67,7 +67,7 @@ class GeometricDrift(nn.Module):
     def sample(self, n: int, device: str | torch.device = "cpu") -> torch.Tensor:
         """Return on-manifold samples in the ambient space [n, ambient_dim].
 
-        Mirrors the working cat-drift notebook flow:
+        Per manifold:
           - SphereManifold:      3D Gaussian noise -> net (3->3) -> L2-normalize.
           - HyperboloidManifold: 2D intrinsic noise -> wrap to H^2 -> net (3->3)
                                  -> unwrap -> wrap.

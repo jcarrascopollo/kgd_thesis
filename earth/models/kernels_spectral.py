@@ -5,133 +5,74 @@ import torch
 import torch.nn as nn
 
 
-def _legendre_stack(z: torch.Tensor, Lmax: int) -> torch.Tensor:
+class TabulatedMaternS2(nn.Module):
     """
-    Compute P_ell(z) for ell = 0..Lmax using the three-term recurrence.
+    Table-backed spectral Matern kernel on S^2 for any (nu, kappa) present in
+    a table file produced by src/matern_tables.py:
+        f(theta) = sum_l w_l P_l(cos theta)   (kernel, normalized to f(0)=1)
+        g(theta) = sum_l w_l P_l'(cos theta)  (ambient-gradient scalar)
+    Both are precomputed in float64 at Lmax=6000 on a sqrt-spaced theta grid
+    (built automatically on first use) and linearly interpolated here, so
+    kernel evaluation is O(1) per pair.
 
-    z: arbitrary shape tensor with values in [-1, 1].
-    returns: tensor of shape [Lmax+1, *z.shape] with P[ell] = P_ell(z).
-    """
-    P = z.new_empty((Lmax + 1,) + z.shape)
-    P[0] = torch.ones_like(z)
-    if Lmax >= 1:
-        P[1] = z
-    for ell in range(1, Lmax):
-        P[ell + 1] = ((2 * ell + 1) * z * P[ell] - ell * P[ell - 1]) / (ell + 1)
-    return P
+    k(x, x) = 1; grad_x k(x, y) = g(x.y) * y is the ambient gradient, with
+    tangent projection left to the caller.
 
-
-def _legendre_derivative_stack(
-    z: torch.Tensor, P: torch.Tensor, eps: float = 1e-7
-) -> torch.Tensor:
-    """
-    Compute P_ell'(z) for ell = 0..Lmax using
-        P_ell'(z) = ell * (z P_ell(z) - P_{ell-1}(z)) / (z^2 - 1).
-
-    Endpoints z = ±1 use the analytic limit
-        P_ell'(1)  = ell(ell+1)/2,
-        P_ell'(-1) = (-1)^{ell+1} ell(ell+1)/2.
-    """
-    Lmax = P.shape[0] - 1
-    dP = z.new_empty(P.shape)
-    dP[0] = torch.zeros_like(z)
-
-    z2m1 = z * z - 1.0
-    near_endpoint = z2m1.abs() < eps
-    safe_z2m1 = torch.where(
-        near_endpoint, torch.full_like(z2m1, 1.0), z2m1
-    )
-
-    for ell in range(1, Lmax + 1):
-        regular = ell * (z * P[ell] - P[ell - 1]) / safe_z2m1
-        endpoint_pos = ell * (ell + 1) / 2.0
-        endpoint_neg = ((-1) ** (ell + 1)) * ell * (ell + 1) / 2.0
-        endpoint = torch.where(z > 0, torch.full_like(z, endpoint_pos),
-                               torch.full_like(z, endpoint_neg))
-        dP[ell] = torch.where(near_endpoint, endpoint, regular)
-    return dP
-
-
-class SpectralMaternS2(nn.Module):
-    """
-    Spectral Matern kernel on S^2 in spherical-harmonic / Legendre form.
-
-    Per Eq. (10) of the paper, restricted to S^2 (d=2), the eigenvalues of
-    -Delta_g are lambda_ell = ell(ell+1) and the per-ell projector contracts
-    over harmonic order m to give the addition theorem
-        sum_m phi_{ell,m}(x) phi_{ell,m}(y)
-            = (2 ell + 1) / (4 pi) * P_ell(x . y).
-    The truncated Matern kernel becomes
-        k(x,y) = sum_{ell=0}^{Lmax} w_ell P_ell(x . y),
-        w_ell  = (2 ell + 1) / (4 pi) * (kappa^2 + ell(ell+1))^{-(nu + 1)}.
-    We also normalize so K(x, x) = sigma2: divide by Z = sum_ell w_ell.
-
-    For nu = inf we use the heat-kernel weights
-        w_ell = (2 ell + 1) / (4 pi) * exp(-kappa^2 * ell(ell+1) / 2).
-
-    Provides batched k(X, Y) and ambient grad_X k(X, Y) (tangent projection
-    is left to the caller, which already does it for the other kernels).
+    self.ell is the kernel's e-folding angle (where f decays to 1/e), used by
+    compute_V_spectral_multi(norm_scale=True) to rescale per-kappa fields.
     """
 
     def __init__(
         self,
-        nu: float = 1.5,
+        nu: float = 2.5,
         kappa: float = 1.0,
-        sigma2: float = 1.0,
-        Lmax: int = 50,
+        table_path: str = "matern_tables.pt",
         eps: float = 1e-7,
     ):
         super().__init__()
-        self.nu = float(nu)
-        self.kappa = float(kappa)
-        self.sigma2 = float(sigma2)
-        self.Lmax = int(Lmax)
-        self.eps = float(eps)
+        tab = torch.load(table_path, weights_only=True)
+        key = f"{float(nu)}_{float(kappa)}"
+        if key not in tab["f"]:
+            raise ValueError(
+                f"(nu={nu}, kappa={kappa}) not in {table_path} "
+                f"(has {sorted(tab['f'])}); see src/matern_tables.py"
+            )
+        self.nu, self.kappa, self.eps = float(nu), float(kappa), float(eps)
+        self.n = int(tab["n"])
+        self.register_buffer("f_tab", tab["f"][key].float())
+        self.register_buffer("g_tab", tab["g"][key].float())
+        self.ell = self._e_folding_angle(tab["f"][key])
 
-        ells = torch.arange(self.Lmax + 1, dtype=torch.float64)
-        lamb = ells * (ells + 1.0)
-        coeff = (2.0 * ells + 1.0) / (4.0 * math.pi)
-        if math.isinf(self.nu):
-            log_w = -0.5 * (self.kappa ** 2) * lamb
-            w = coeff * torch.exp(log_w)
-        else:
-            w = coeff * (self.kappa ** 2 + lamb) ** (-(self.nu + 1.0))
-        Z = w.sum()
-        w_normalized = self.sigma2 * w / Z
-        self.register_buffer("weights", w_normalized.float())
+    def _e_folding_angle(self, f: torch.Tensor) -> float:
+        """Angle where the kernel decays to 1/e, interpolated from the table."""
+        target = math.exp(-1.0)
+        idx = int((f < target).long().argmax())
+        theta = lambda i: (i / (self.n - 1)) ** 2 * math.pi
+        f0, f1 = float(f[idx - 1]), float(f[idx])
+        frac = (f0 - target) / (f0 - f1)
+        return theta(idx - 1) + frac * (theta(idx) - theta(idx - 1))
 
-    def _weights(self, ref: torch.Tensor) -> torch.Tensor:
-        return self.weights.to(device=ref.device, dtype=ref.dtype)
+    def _interp(self, table: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """Linear interpolation on the sqrt-spaced theta grid
+        theta_i = (i / (n-1))^2 * pi, whose inverse is analytic."""
+        theta = torch.acos(z)
+        u = torch.sqrt(theta / math.pi).clamp(0.0, 1.0) * (self.n - 1)
+        i0 = u.long().clamp(0, self.n - 2)
+        frac = u - i0
+        return table[i0] * (1.0 - frac) + table[i0 + 1] * frac
 
     @torch.no_grad()
     def k_pairwise(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
-        """
-        X: [B, 3], Y: [N, 3], assumed unit-norm.
-        returns: [B, N] with K_{ij} = k(X_i, Y_j).
-        """
+        """X: [B, 3], Y: [N, 3] unit-norm -> [B, N]."""
         out_dtype = X.dtype
-        Xf, Yf = X.float(), Y.float()
-        z = (Xf @ Yf.T).clamp(-1.0 + self.eps, 1.0 - self.eps)
-        P = _legendre_stack(z, self.Lmax)  # [Lmax+1, B, N]
-        w = self._weights(z)
-        return torch.einsum("l,lbn->bn", w, P).to(out_dtype)
+        z = (X.float() @ Y.float().T).clamp(-1.0 + self.eps, 1.0 - self.eps)
+        return self._interp(self.f_tab, z).to(out_dtype)
 
     @torch.no_grad()
     def grad_x_pairwise(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
-        """
-        Ambient gradient of k(x, y) wrt x.
-
-        d/dx k(x, y) = (sum_ell w_ell P_ell'(x.y)) * y, since x.y is linear in x.
-        Tangent projection at x is the caller's responsibility.
-
-        X: [B, 3], Y: [N, 3].
-        returns: [B, N, 3].
-        """
+        """Ambient grad_x k(x, y) = g(x.y) * y. X: [B, 3], Y: [N, 3] -> [B, N, 3]."""
         out_dtype = X.dtype
         Xf, Yf = X.float(), Y.float()
         z = (Xf @ Yf.T).clamp(-1.0 + self.eps, 1.0 - self.eps)
-        P = _legendre_stack(z, self.Lmax)
-        dP = _legendre_derivative_stack(z, P, eps=self.eps)
-        w = self._weights(z)
-        scalar = torch.einsum("l,lbn->bn", w, dP)  # [B, N]
-        return (scalar.unsqueeze(-1) * Yf.unsqueeze(0)).to(out_dtype)  # [B, N, 3]
+        scalar = self._interp(self.g_tab, z)  # [B, N]
+        return (scalar.unsqueeze(-1) * Yf.unsqueeze(0)).to(out_dtype)

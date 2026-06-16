@@ -1,60 +1,100 @@
 # 🧬 DNA promoter experiments
 
+Conditional generation of human promoter sequences by **kernel-gradient drifting**.
+One dilated-CNN backbone maps `noise + per-position CAGE signal → nucleotide
+logits`; the drifting loss transports those logits toward real sequences under a
+kernel on the chosen geometry. Conditioning is induced by **activity-stratified
+("coherent") batches** rather than by the kernel itself.
+
 Conda env: see `../environment.yml`.
-Promoter dataset is loaded from `data_dir` (set in `configs/config.yaml`).
 
 ## 📁 Layout
 
 ```
 configs/
-  config.yaml         training defaults (data_dir, batch_size, model, train, ...)
-  winners.yaml        per-formulation hyperparameters from our sweeps (committed)
-sweep.yaml            wandb sweep template
+  config.yaml        training defaults (data_dir, geometry, optimizer, objective)
+  winners.yaml       tuned per-formulation scalars (committed)
 src/
-  main.py             single-run training entry point (used by the sweep agent)
-  train.py            training loop
-models/  task/        model code and dataset loader
+  main.py            entry point: config.yaml + winners.yaml + CLI -> one run
+  train.py           training loop, evaluation, 3-checkpoint test eval
+  model/
+    backbone.py        20-block dilated 1D CNN (time-conditioning removed)
+    drift_core.py      drift losses: ambient / simplex / sphere (+ grad form)
+    spectral_kernel.py truncated spherical-harmonic Matern kernel on S^3
+  data/
+    dataset.py         pyfaidx + pybigtools promoter dataset (chromosome splits)
+    cluster_sampler.py coherent (activity-stratified) batch sampler
+  eval/
+    kmer.py            pooled 6-mer frequency correlation
+    sei.py sei_eval.py Sei chromatin model + the H3K4me3 activity readout
+  utils/logger.py
 ```
+
+## ⚙️ Setup
+
+Provide a data directory containing the promoter FASTA (+ `.fai`), the
+plus/minus CAGE bigWigs, the FANTOM TSS table and the Sei weights
+(`best.sei.model.pth.tar`). `data.data_dir` in `configs/config.yaml` defaults to
+the relative `data/dna_promoter` (resolved from the `dna/` directory you run
+from) — either symlink your copy there (`ln -s /abs/path dna/data`) or override
+per-run with `--data_dir /abs/path`. Splits are by chromosome: **train** = all
+but chr8/9/10, **valid** = chr10, **test** = chr8/9.
 
 ## 🎯 Reproduce a paper recipe
 
 ```bash
 cd dna
-python -m src.main --formulation sphere-laplace-gradient
+python -m src.main --formulation sphere-grad        # headline winner
 ```
 
-`--formulation` loads `eta`, `sigma`, `max_step`, `lr`, plus the static
-formulation fields (`model_type`, `kernel_type`, `use_grad_form`) from
-`configs/winners.yaml`. Available keys: `sphere-laplace`,
-`sphere-gaussian-gradient`, `sphere-laplace-gradient`. Any explicit CLI flag
-overrides the value pulled from the YAML.
+`--formulation` pins the cell's geometry and loads its tuned scalars from
+`configs/winners.yaml`. Available keys:
 
-## ⚡ Run a single training job
+| formulation       | geometry                         | grad form |
+|-------------------|----------------------------------|-----------|
+| `ambient-nograd`  | raw logits (unbounded)           | no        |
+| `ambient-grad`    | raw logits                       | yes       |
+| `simplex-nograd`  | softmax simplex                  | no        |
+| `simplex-grad`    | softmax simplex                  | yes       |
+| `sphere-nograd`   | Fisher–Rao sphere (√-embedding)  | no        |
+| **`sphere-grad`** | Fisher–Rao sphere                | **yes**   |
+| `spectral`        | Matern kernel score on `(S³₊)^L` | n/a       |
 
-Edit `configs/config.yaml` to pick the formulation (`type`, `kernel_type`,
-`use_grad_form`, `kernel_norm`) and hyperparameters, then:
+All cells use coherent batches (`sei_batch_tau 0.1`), 200 epochs, batch 128,
+EMA 0.999 and the satisficing objective. Any field can be overridden, e.g.
+
+```bash
+python -m src.main --formulation sphere-grad --seed 1 --epochs 200
+```
+
+Reported numbers are **test (chr8/9) at the best-k-mer checkpoint**, mean ± std
+over seeds 0/1/2 (`wandb` summary keys `test_{kmer_corr,sei_mse}_at_best_kmer`):
+
+| formulation     | 6-mer corr ↑   | Sei MSE ↓        |
+|-----------------|----------------|------------------|
+| ambient-nograd  | 0.555 ± 0.027  | 0.044 ± 0.001    |
+| ambient-grad    | 0.617 ± 0.013  | **0.032 ± 0.001** |
+| simplex-nograd  | 0.70 ± 0.10    | 0.047 ± 0.004    |
+| simplex-grad    | 0.82 ± 0.02    | 0.045 ± 0.004    |
+| sphere-nograd   | 0.78 ± 0.08    | 0.044 ± 0.004    |
+| **sphere-grad** | **0.84 ± 0.04**| 0.043 ± 0.002    |
+| spectral        | ~0.78          | ~0.049           |
+
+
+## ⚡ Run a single custom job
+
+Edit `configs/config.yaml` (or override on the CLI) to pick a geometry and
+hyperparameters, then:
 
 ```bash
 cd dna
-python -m src.main
+python -m src.main \
+  --sphere true --grad_form true --dist_norm true \
+  --lr 1.1e-4 --t_list "0.01,0.04,0.15" \
+  --sei_batch_tau 0.1 --epochs 200 --seed 0
 ```
 
-Any field in the config can be overridden on the CLI, e.g.
+Exactly one of `--sphere/--simplex/--spectral` may be true (all false = the
+ambient/raw-logit cell). `grad_form` does not apply to the spectral kernel.
 
-```bash
-python -m src.main --model_type sphere --kernel_type laplace \
-  --use_grad_form true --kernel_norm softmax \
-  --sigma 0.05 --eta 0.1 --max_step 0.5 --lr 1e-5 \
-  --temperatures "0.02, 0.05, 0.2"
-```
 
-## 🔭 Run a wandb sweep
-
-`sweep.yaml` is the template. Fill in the placeholders (`name`, the formulation
-parameters, and the `values` lists for the tuned axes), then:
-
-```bash
-cd dna
-wandb sweep sweep.yaml          # prints SWEEP_ID
-wandb agent ENTITY/PROJECT/SWEEP_ID
-```

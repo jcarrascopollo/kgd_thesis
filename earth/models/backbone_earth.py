@@ -3,7 +3,9 @@ import torch.nn.functional as F
 
 
 class EarthModel(nn.Module):
-    def __init__(self, input_dim=3, hidden_dim=2048, n_blocks=10, output_dim=3):
+    """Smallish residual-free MLP backbone mapping noise -> R^3."""
+
+    def __init__(self, input_dim=3, hidden_dim=128, n_blocks=4, output_dim=3):
         super().__init__()
 
         self.input = nn.Linear(input_dim, hidden_dim)

@@ -1,5 +1,4 @@
-"""Render Fig. 4 (C2ST vs Matérn ν) from
-results/swissroll/paper-fig/metrics.json (produced by run_sweep.py).
+"""Render Fig. 5.2 (C2ST vs Matérn ν) from run_sweep.py's metrics.json.
 
 Edit METHODS_KEEP / NU_DROP below to adjust which lines/points are shown.
 """
@@ -19,6 +18,9 @@ METHODS_KEEP = ["base", "grad"]
 NU_DROP = {2.5}
 
 METHOD_COLORS = {"base": "#2ca02c", "grad": "#1f77b4"}
+# Display labels only -- keys stay the data tokens (config update_type / JSON
+# "name"); these strings are what appears in the figure legend.
+METHOD_LABELS = {"base": "Displacement", "grad": "Gradient"}
 
 
 def _mean_std(values):
@@ -61,7 +63,8 @@ def _plot_panel(ax, per_method, ylabel):
         ss = np.array([r[2] for r in rows])
         color = METHOD_COLORS.get(name)
         ax.fill_between(xs, ms - ss, ms + ss, color=color, alpha=0.18, linewidth=0)
-        ax.plot(xs, ms, marker="o", color=color, label=name, lw=2.0,
+        ax.plot(xs, ms, marker="o", color=color,
+                label=METHOD_LABELS.get(name, name), lw=2.0,
                 ms=6, mec="white", mew=1.2, zorder=3)
     ax.axhline(0.5, ls="--", c="gray", lw=1, alpha=0.7, label="chance", zorder=1)
     xs_any = [r[0] for r in next(iter(per_method.values()))]
